@@ -1,0 +1,20 @@
+diff --git a/src/plugins/intel_cpu/src/nodes/executors/convolution_implementations.cpp b/src/plugins/intel_cpu/src/nodes/executors/convolution_implementations.cpp
+index 4d5641aa..9d7fe18b 100644
+--- a/src/plugins/intel_cpu/src/nodes/executors/convolution_implementations.cpp
++++ b/src/plugins/intel_cpu/src/nodes/executors/convolution_implementations.cpp
+@@ -319,12 +319,13 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
+             "convolution_dnnl_nspc_nspc_unconditional_acl", ExecutorType::Dnnl, OperationType::Convolution,
+             // supports
+             [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+-#if defined(OPENVINO_ARCH_ARM64)
++                // Not #if: MSVC doesn't compile a directive inside the arguments of OV_CPU_INSTANCE_ACL
++                OV_CPU_ARM64(
+                 VERIFY(!aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(srcType(config),
+                                                                                   config.attrs.inputZeroPointsType) ||
+                            dstType(config) != ov::element::f32,
+                        UNSUPPORTED_BY_EXECUTOR);
+-#endif
++                )
+                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nspc, LayoutType::ncsp, LayoutType::nspc, LayoutType::nspc},
+                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
+                 return true;

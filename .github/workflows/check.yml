@@ -1,0 +1,150 @@
+name: Windows ARM64 build check
+
+on:
+  push:
+    branches: ['ci/windows-arm64-build-check']
+
+permissions:
+  contents: read
+
+env:
+  OPENVINO_COMMIT: bce20dab57ea85725f09673b3b63e4a9d0ee047e  # master, 21 Dec 2026
+
+# Runner, compiler, packages and CMake options are those of OpenVINO's job "Windows ARM64 (VS 2022, Python 3.11, Release)".
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: windows-11-arm
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: plugin, name: 'CPU plugin with the change, then without it' }
+          - { id: full, name: 'Full build with the change' }
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}\ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: pch_defines,time_macros
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - name: Git settings
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - name: Check out the patch
+        uses: actions/checkout@v5
+        with:
+          path: check
+
+      - name: Check out OpenVINO master
+        uses: actions/checkout@v5
+        with:
+          repository: openvinotoolkit/openvino
+          ref: ${{ env.OPENVINO_COMMIT }}
+          path: openvino
+          submodules: recursive
+
+      - name: Python 3.11
+        uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.11'
+
+      - name: Python packages
+        run: |
+          python -m pip install -r openvino/src/bindings/python/wheel/requirements-dev.txt
+          python -m pip install --force-reinstall -r openvino/src/frontends/onnx/tests/requirements.txt
+          python -m pip install -r openvino/src/frontends/tensorflow/tests/requirements.txt
+          python -m pip install -r openvino/src/frontends/tensorflow_lite/tests/requirements.txt
+          python -m pip install certifi==2026.7.22 packaging==26.3 scons==4.11.1
+          echo "SSL_CERT_FILE=$(python -m certifi)" >> $env:GITHUB_ENV
+
+      - name: Restore ccache
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ matrix.id }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.id }}-
+            ccache-
+
+      - name: MSVC 14.44 for ARM64
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+        with:
+          arch: arm64
+          toolset: '14.44'
+
+      - name: Install ccache
+        uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          save: false
+          restore: false
+
+      - name: Apply the change
+        run: |
+          git -C openvino apply --verbose "$env:GITHUB_WORKSPACE\check\fix.patch"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C openvino --no-pager diff
+
+      - name: Configure
+        run: |
+          cmake -G 'Ninja Multi-Config' -DENABLE_PYTHON=ON -DENABLE_WHEEL=OFF -DENABLE_TESTS=ON -DENABLE_OV_GGUF_FRONTEND=ON -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF `
+            -DENABLE_STRICT_DEPENDENCIES=OFF -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_SAMPLES=OFF `
+            '-DFETCHCONTENT_BASE_DIR=C:\fcc\ninja_multi_config' -S openvino -B build
+
+      - name: Build the CPU plugin with the change
+        if: matrix.id == 'plugin'
+        run: |
+          cmake --build build --config Release --target openvino_intel_cpu_plugin -- -k 0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $dll = Get-ChildItem openvino\bin -Recurse -Filter openvino_intel_cpu_plugin.dll | Select-Object -First 1
+          "$($dll.FullName), $($dll.Length) bytes"
+          dumpbin /headers $dll.FullName | Select-String 'machine \('
+
+      - name: Control - master without the change has to fail with C2121
+        if: matrix.id == 'plugin'
+        run: |
+          $ErrorActionPreference = 'Continue'; $PSNativeCommandUseErrorActionPreference = $false
+          git -C openvino apply -R "$env:GITHUB_WORKSPACE\check\fix.patch"
+          git -C openvino status --short --ignore-submodules
+          $out = cmake --build build --config Release --target openvino_intel_cpu_plugin 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out.Split("`n") | Select-String 'FAILED|error C' | Select-Object -First 6
+          "exit code of the build: $code"
+          if ($code -eq 0 -or $out -notmatch 'C2121') { Write-Output 'NOT as expected'; exit 1 }
+          Write-Output 'As expected: master does not build, the change is what fixes it.'
+          exit 0
+
+      - name: Full build with the change
+        if: matrix.id == 'full'
+        run: cmake --build build --config Release -- --quiet -k 0
+
+      - name: Tests of the ARM64 INT8 convolution and all CPU unit tests
+        if: matrix.id == 'full'
+        continue-on-error: true
+        timeout-minutes: 50
+        run: |
+          $ErrorActionPreference = 'Continue'; $PSNativeCommandUseErrorActionPreference = $false
+          $bin = (Get-ChildItem openvino\bin -Recurse -Filter ov_cpu_unit_tests.exe | Select-Object -First 1).DirectoryName
+          $tbb = Get-ChildItem openvino\temp, build -Recurse -Filter 'tbb*.dll' -ErrorAction SilentlyContinue | ForEach-Object DirectoryName | Sort-Object -Unique
+          $env:PATH = "$bin;$($tbb -join ';');$env:PATH"
+          & "$bin\ov_cpu_unit_tests.exe" '--gtest_filter=*DotKernelTest*' | Select-Object -Last 12
+          "RESULT dot kernel unit tests, exit code $LASTEXITCODE"
+          & "$bin\ov_cpu_func_tests.exe" '--gtest_filter=*ConvAndFQ*:*NonFoldableFQ*:*ConvZeroPoint*' | Select-Object -Last 40
+          "RESULT INT8 convolution functional tests, exit code $LASTEXITCODE"
+          & "$bin\ov_cpu_unit_tests.exe" | Select-Object -Last 40
+          "RESULT all CPU unit tests, exit code $LASTEXITCODE"
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ matrix.id }}-${{ github.run_id }}
