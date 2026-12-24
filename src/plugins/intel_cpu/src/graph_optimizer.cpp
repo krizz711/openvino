@@ -2568,7 +2568,22 @@ void GraphOptimizer::FusePerformedAsScaleShiftAndFakeQuantize(Graph& graph) {
         // (Const node return 1 by default as channel dim.)
         // Look into FQScaleshiftWithConstantShift test
         const auto nonConstPort = (parent->getParentEdgeAt(0)->getParent()->isConstant() ? 1 : 0);
-        const auto channelPos = parent->getParentEdgeAt(nonConstPort)->getParent()->getFusingAxis();
+        const auto scaleShiftInput = parent->getParentEdgeAt(nonConstPort)->getParent();
+        const auto channelPos = scaleShiftInput->getFusingAxis();
+
+        // FakeQuantize applies per channel values over its own axis. The scale shift can have another channel axis
+        // (e.g. the last one after MatMul). Then they can be fused only if FakeQuantize is per tensor and becomes
+        // a post operation of the scale shift input.
+        if (channelPos != static_cast<int>(fakeQuantizeNode->getAxis())) {
+            if (fakeQuantizeNode->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
+                return false;
+            }
+            const bool isPerChannelScaleShift = scalesBuffer.size() > 1 || shiftsBuffer.size() > 1;
+            if (isPerChannelScaleShift &&
+                (scaleShiftInput->getChildEdges().size() != 1 || !scaleShiftInput->canFuse(child))) {
+                return false;
+            }
+        }
 
         if (outputShape.isDynamic()) {
             if (outputDims[channelPos] == Shape::UNDEFINED_DIM) {

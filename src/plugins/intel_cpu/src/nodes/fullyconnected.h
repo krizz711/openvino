@@ -55,7 +55,7 @@ public:
     }
 
     int getFusingAxis() const override {
-        return getOutputShapeAtPort(0).getRank() == 3 ? 2 : 1;
+        return static_cast<int>(getOutputShapeAtPort(0).getRank()) - 1;
     }
 
     const std::vector<impl_desc_type>& getDefaultImplPriority() override;
